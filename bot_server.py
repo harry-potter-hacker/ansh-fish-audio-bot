@@ -7,7 +7,7 @@ import uuid
 from typing import Dict, List, Optional, Set
 from fastapi import FastAPI
 import requests
-from tts_engine import get_api_keys, mask_key, set_runtime_api_keys
+from tts_engine import check_api_keys_health, get_api_keys, mask_key, set_runtime_api_keys
 
 app = FastAPI(title="Telegram TTS GitHub Auto-Worker Bot")
 
@@ -505,14 +505,17 @@ def _cleanup_pending_uploads():
 def _send_telegram_message(chat_id: str, text: str):
     if not BOT_TOKEN or not chat_id:
         return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text[:4000]},
-            timeout=20,
-        )
-    except Exception:
-        pass
+    max_len = 3900
+    for i in range(0, len(text or ""), max_len):
+        part = text[i : i + max_len]
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": chat_id, "text": part},
+                timeout=20,
+            )
+        except Exception:
+            pass
 
 
 def _broadcast_to_all_users(text: str) -> tuple[int, int]:
@@ -760,6 +763,7 @@ def _handle_telegram_update(update: dict):
             "/addkeys <k1,k2,...>\n"
             "/replacekeys <k1,k2,...>\n"
             "/keys\n"
+            "/checkkeys\n"
             "/broadcast <message>",
         )
         return
@@ -917,6 +921,37 @@ def _handle_telegram_update(update: dict):
             chat_id,
             f"Total active keys: {len(keys_now)} (Budget: {len(keys_now) * WORKERS_PER_KEY} workers)\n{masked_list}",
         )
+        return
+
+    if text.startswith("/checkkeys"):
+        if not _is_owner(uid):
+            _send_telegram_message(chat_id, "Only Owner ID can check keys.")
+            return
+        voices = _get_voices(force_refresh=True)
+        chosen_voice_key = _get_user_voice(uid)
+        probe_voice_id = (
+            voices[chosen_voice_key]["id"]
+            if chosen_voice_key and chosen_voice_key in voices
+            else (next(iter(voices.values()))["id"] if voices else "")
+        )
+        if not probe_voice_id:
+            _send_telegram_message(chat_id, "Key check ke liye kam se kam ek voice (/addvoice) chahiye.")
+            return
+        _send_telegram_message(chat_id, "Manual key health check start ho raha hai...")
+        report = check_api_keys_health(voice_id=probe_voice_id, max_workers=2)
+        lines = [
+            f"Key Health: {report['working']}/{report['total']} working "
+            f"(failed: {report['failed']})"
+        ]
+        for r in report.get("results", []):
+            is_ok = bool(r.get("working"))
+            mark = "OK" if is_ok else "FAIL"
+            key_disp = r.get("key_masked") if is_ok else (r.get("api_key") or r.get("key_masked"))
+            lines.append(
+                f"[{mark}] #{r.get('index')} {key_disp} -> "
+                f"{r.get('status')} (HTTP {r.get('http_status')}, {r.get('latency_ms')}ms)"
+            )
+        _send_telegram_message(chat_id, "\n".join(lines))
         return
 
     if text.startswith("/broadcast"):
