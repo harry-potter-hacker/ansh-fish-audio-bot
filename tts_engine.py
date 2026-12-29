@@ -50,7 +50,7 @@ def _fetch_supabase_keys() -> Optional[List[str]]:
     try:
         resp = requests.get(
             f"{url}/rest/v1/fish_api_keys",
-            params={"select": "api_key", "order": "created_at.asc"},
+            params={"select": "api_key", "order": "created_at.desc"},
             headers=_supabase_headers(key),
             timeout=15,
         )
@@ -147,11 +147,14 @@ def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> L
 
     with _RUNTIME_KEYS_LOCK:
         existing_sb = _fetch_supabase_keys()
-        base = list(_RUNTIME_KEYS)
+        base: List[str] = []
         if existing_sb:
             for k in existing_sb:
                 if k not in base:
                     base.append(k)
+        for k in _RUNTIME_KEYS:
+            if k not in base:
+                base.append(k)
         if not base:
             base = _env_api_keys()
 
@@ -162,8 +165,9 @@ def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> L
             updated = []
             _replace_supabase_keys([], added_by=added_by)
         else:
-            updated = list(base)
-            for k in incoming:
+            # Prepend newly added keys so newest keys stay at the front.
+            updated = list(incoming)
+            for k in base:
                 if k not in updated:
                     updated.append(k)
             _upsert_supabase_keys(incoming, added_by=added_by)
@@ -174,12 +178,8 @@ def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> L
 
 
 def get_api_keys() -> List[str]:
-    """Return merged unique keys from environment, Supabase, and runtime memory."""
+    """Return merged unique keys prioritizing newest Supabase/runtime keys first."""
     merged: List[str] = []
-
-    for k in _env_api_keys():
-        if k not in merged:
-            merged.append(k)
 
     sb_keys = _fetch_supabase_keys()
     with _RUNTIME_KEYS_LOCK:
@@ -190,6 +190,10 @@ def get_api_keys() -> List[str]:
         for k in _RUNTIME_KEYS:
             if k not in merged:
                 merged.append(k)
+
+    for k in _env_api_keys():
+        if k not in merged:
+            merged.append(k)
 
     return merged
 
@@ -268,18 +272,18 @@ def _synthesize_chunk_with_retry(
     max_rounds: int = 3,
     timeout_sec: int = 45,
 ) -> tuple[bytes, int]:
-    """Rotate across available API keys with backoff retries on transient errors."""
+    """Try newest keys first (index 0) and fall back across remaining keys on errors."""
     valid_keys = [k.strip() for k in api_keys if k and k.strip()]
     if not valid_keys:
         raise RuntimeError("No valid Fish Audio API keys found.")
 
     num_keys = len(valid_keys)
-    key_cursor = start_key_index % num_keys
+    base_cursor = start_key_index % num_keys
     last_error = "unknown error"
 
     for round_idx in range(max_rounds):
         for offset in range(num_keys):
-            idx = (key_cursor + offset) % num_keys
+            idx = (base_cursor + offset) % num_keys
             api_key = valid_keys[idx]
 
             try:
@@ -301,8 +305,7 @@ def _synthesize_chunk_with_retry(
                 )
 
                 if resp.status_code == 200 and resp.content:
-                    next_idx = (idx + 1) % num_keys
-                    return resp.content, next_idx
+                    return resp.content, 0
 
                 detail = _clean_error_detail(resp.text)
                 last_error = (
@@ -318,8 +321,6 @@ def _synthesize_chunk_with_retry(
                     f"[round {round_idx + 1}/{max_rounds}, key #{idx + 1}/{num_keys}] "
                     f"Network error: {_clean_error_detail(str(exc))}"
                 )
-
-        key_cursor = (key_cursor + 1) % num_keys
 
         if round_idx < max_rounds - 1:
             sleep_time = min(20, (2 * (round_idx + 1))) + random.uniform(0.2, 1.0)
@@ -395,12 +396,11 @@ def generate_stitched_audio(
     else:
         def _run_chunk(item):
             idx, chunk_text = item
-            start_idx = idx % num_keys
             audio_bytes, _ = _synthesize_chunk_with_retry(
                 chunk_text=chunk_text,
                 voice_id=voice_id.strip(),
                 api_keys=api_keys,
-                start_key_index=start_idx,
+                start_key_index=0,
                 max_rounds=3,
                 timeout_sec=45,
             )
