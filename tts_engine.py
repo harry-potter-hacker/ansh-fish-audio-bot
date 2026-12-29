@@ -6,10 +6,12 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterable, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional
+
+import requests
 from dotenv import load_dotenv
 from pydub import AudioSegment
-import requests
 
 load_dotenv()
 
@@ -165,7 +167,6 @@ def set_runtime_api_keys(keys_input, mode: str = "add", added_by: str = "") -> L
             updated = []
             _replace_supabase_keys([], added_by=added_by)
         else:
-            # Prepend newly added keys so newest keys stay at the front.
             updated = list(incoming)
             for k in base:
                 if k not in updated:
@@ -211,8 +212,126 @@ def _clean_error_detail(raw_text: str) -> str:
     return compact[:220] if compact else "empty response body"
 
 
+# -------------------- MANUAL KEY HEALTH CHECK -------------------- #
+
+def check_single_key(
+    api_key: str,
+    voice_id: str,
+    probe_text: str = "ok",
+    timeout_sec: int = 15,
+) -> Dict[str, Any]:
+    """Probe one Fish Audio API key once (no retry storm)."""
+    key_clean = (api_key or "").strip()
+    start_t = time.monotonic()
+
+    record: Dict[str, Any] = {
+        "api_key": key_clean,
+        "key_masked": mask_key(key_clean),
+        "status": "unknown",
+        "working": False,
+        "http_status": None,
+        "latency_ms": 0,
+        "detail": "",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    if not key_clean:
+        record["status"] = "invalid"
+        record["detail"] = "empty key"
+        return record
+
+    try:
+        resp = requests.post(
+            FISH_TTS_URL,
+            headers={
+                "Authorization": f"Bearer {key_clean}",
+                "Content-Type": "application/json",
+                "model": FISH_MODEL,
+            },
+            json={
+                "text": probe_text,
+                "reference_id": voice_id.strip(),
+                "format": "mp3",
+                "mp3_bitrate": 128,
+                "latency": "balanced",
+            },
+            timeout=timeout_sec,
+        )
+        record["latency_ms"] = int((time.monotonic() - start_t) * 1000)
+        record["http_status"] = resp.status_code
+
+        if resp.status_code == 200 and resp.content:
+            record["status"] = "working"
+            record["working"] = True
+            record["detail"] = f"{len(resp.content)} bytes"
+            return record
+
+        detail = _clean_error_detail(resp.text)
+        record["detail"] = detail
+        if resp.status_code in (401, 403):
+            record["status"] = "invalid"
+        elif resp.status_code == 402:
+            record["status"] = "quota_exceeded"
+        elif resp.status_code == 429:
+            record["status"] = "rate_limited"
+        else:
+            record["status"] = "error"
+        return record
+
+    except requests.RequestException as exc:
+        record["latency_ms"] = int((time.monotonic() - start_t) * 1000)
+        record["status"] = "network_error"
+        record["detail"] = _clean_error_detail(str(exc))
+        return record
+
+
+def check_api_keys_health(
+    voice_id: str,
+    keys: Optional[List[str]] = None,
+    max_workers: int = 2,
+    delay_min_sec: float = 0.4,
+    delay_max_sec: float = 1.0,
+    probe_text: str = "ok",
+    timeout_sec: int = 15,
+) -> Dict[str, Any]:
+    """Manually check keys with low concurrency + jitter to reduce 429 bursts."""
+    pool = keys if keys is not None else get_api_keys()
+    valid_keys = [k.strip() for k in pool if k and k.strip()]
+
+    if not valid_keys:
+        return {"total": 0, "working": 0, "failed": 0, "results": []}
+
+    safe_workers = max(1, min(max_workers, 3, len(valid_keys)))
+    pace_lock = threading.Lock()
+    indexed: List[Optional[Dict[str, Any]]] = [None] * len(valid_keys)
+
+    def _probe(idx: int, k: str) -> tuple[int, Dict[str, Any]]:
+        with pace_lock:
+            if delay_max_sec > 0:
+                time.sleep(random.uniform(max(0.0, delay_min_sec), max(delay_min_sec, delay_max_sec)))
+        info = check_single_key(k, voice_id=voice_id, probe_text=probe_text, timeout_sec=timeout_sec)
+        info["index"] = idx + 1  # 1 = newest key
+        return idx, info
+
+    with ThreadPoolExecutor(max_workers=safe_workers) as executor:
+        futures = [executor.submit(_probe, i, k) for i, k in enumerate(valid_keys)]
+        for fut in as_completed(futures):
+            idx, info = fut.result()
+            indexed[idx] = info
+
+    results = [r for r in indexed if r is not None]
+    working = sum(1 for r in results if r["working"])
+    return {
+        "total": len(results),
+        "working": working,
+        "failed": len(results) - working,
+        "results": results,
+    }
+
+
+# -------------------- TTS GENERATION PIPELINE -------------------- #
+
 def split_text_into_chunks(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> List[str]:
-    """Split text along sentence/purnaram boundaries within max_chars."""
     normalized = re.sub(r"\s+", " ", (text or "").strip())
     if not normalized:
         return []
@@ -230,7 +349,6 @@ def split_text_into_chunks(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> Lis
             if current:
                 chunks.append(current)
                 current = ""
-
             words = sentence.split(" ")
             word_buf = ""
             for word in words:
@@ -260,7 +378,6 @@ def split_text_into_chunks(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> Lis
 
     if current:
         chunks.append(current)
-
     return chunks
 
 
@@ -269,10 +386,9 @@ def _synthesize_chunk_with_retry(
     voice_id: str,
     api_keys: List[str],
     start_key_index: int = 0,
-    max_rounds: int = 3,
-    timeout_sec: int = 45,
+    max_rounds: int = 2,
+    timeout_sec: int = 30,
 ) -> tuple[bytes, int]:
-    """Try newest keys first (index 0) and fall back across remaining keys on errors."""
     valid_keys = [k.strip() for k in api_keys if k and k.strip()]
     if not valid_keys:
         raise RuntimeError("No valid Fish Audio API keys found.")
@@ -323,14 +439,13 @@ def _synthesize_chunk_with_retry(
                 )
 
         if round_idx < max_rounds - 1:
-            sleep_time = min(20, (2 * (round_idx + 1))) + random.uniform(0.2, 1.0)
+            sleep_time = min(12, 2 * (round_idx + 1)) + random.uniform(0.2, 0.8)
             time.sleep(sleep_time)
 
     raise RuntimeError(f"All API keys failed for chunk. Last error: {last_error}")
 
 
 def stitch_mp3_chunks(mp3_chunks: List[bytes], pause_ms: int = SILENCE_PAUSE_MS) -> io.BytesIO:
-    """Stitch MP3 chunks in exact order with silence pauses using pydub/ffmpeg."""
     if not mp3_chunks:
         raise RuntimeError("No audio chunks generated to stitch.")
 
@@ -342,7 +457,6 @@ def stitch_mp3_chunks(mp3_chunks: List[bytes], pause_ms: int = SILENCE_PAUSE_MS)
             part_path = os.path.join(tmp_dir, f"part_{idx:04d}.mp3")
             with open(part_path, "wb") as f:
                 f.write(chunk_bytes)
-
             segment = AudioSegment.from_mp3(part_path)
             if idx == 0:
                 combined = segment
@@ -362,9 +476,8 @@ def generate_stitched_audio(
     voice_id: str,
     max_chars: int = DEFAULT_MAX_CHARS,
     pause_ms: int = SILENCE_PAUSE_MS,
-    max_workers: int = 25,
+    max_workers: int = 20,
 ) -> io.BytesIO:
-    """Full pipeline: chunk text -> concurrent chunk synthesis -> stitch MP3."""
     if not voice_id or not voice_id.strip():
         raise ValueError("A valid voice_id is required.")
 
@@ -377,7 +490,7 @@ def generate_stitched_audio(
         raise ValueError("Script text is empty after cleaning.")
 
     num_keys = len(api_keys)
-    workers_per_key = max(1, int(os.getenv("WORKERS_PER_KEY", "5")))
+    workers_per_key = max(1, int(os.getenv("WORKERS_PER_KEY", "4")))
     workers = max(1, min(max_workers, len(chunks), num_keys * workers_per_key))
     mp3_parts: List[bytes] = [b""] * len(chunks)
 
@@ -389,8 +502,8 @@ def generate_stitched_audio(
                 voice_id=voice_id.strip(),
                 api_keys=api_keys,
                 start_key_index=key_idx,
-                max_rounds=3,
-                timeout_sec=45,
+                max_rounds=2,
+                timeout_sec=30,
             )
             mp3_parts[idx] = mp3_bytes
     else:
@@ -401,8 +514,8 @@ def generate_stitched_audio(
                 voice_id=voice_id.strip(),
                 api_keys=api_keys,
                 start_key_index=0,
-                max_rounds=3,
-                timeout_sec=45,
+                max_rounds=2,
+                timeout_sec=30,
             )
             return idx, audio_bytes
 
