@@ -12,6 +12,11 @@ on:
         required: false
         default: "25"
         type: string
+  repository_dispatch:
+    types: [generate_tts_episode]
+
+env:
+  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "false"
 
 jobs:
   generate-audio:
@@ -34,13 +39,46 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Resolve job metadata
+        id: meta
+        run: |
+          JOB_ID="${{ github.event.inputs.job_id || github.event.client_payload.job_id || github.run_id }}"
+          WORKERS="${{ github.event.inputs.workers || github.event.client_payload.workers || '25' }}"
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+          echo "workers=$WORKERS" >> "$GITHUB_OUTPUT"
+          mkdir -p "/tmp/ckpt_${JOB_ID}/chunks"
+
+      - name: Restore previous chunk checkpoint (if any)
+        id: restore_ckpt
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: tts-ckpt-${{ steps.meta.outputs.job_id }}
+          path: /tmp/ckpt_${{ steps.meta.outputs.job_id }}/chunks
+
       - name: Run TTS worker
+        id: worker
         env:
-          JOB_ID: ${{ github.event.inputs.job_id }}
+          JOB_ID: ${{ steps.meta.outputs.job_id }}
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          CKPT_DIR: /tmp/ckpt_${{ steps.meta.outputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_CALLBACK_SECRET: ${{ secrets.WORKER_CALLBACK_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TG_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          LOG_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           WORKERS_PER_KEY: "3"
-          MAX_WORKERS: ${{ github.event.inputs.workers || '25' }}
+          MAX_WORKERS: ${{ steps.meta.outputs.workers }}
         run: python worker_github.py
+
+      - name: Save chunk checkpoint for next run
+        if: steps.worker.outputs.handoff == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-ckpt-${{ steps.meta.outputs.job_id }}
+          path: /tmp/ckpt_${{ steps.meta.outputs.job_id }}/chunks
+          retention-days: 1
+          if-no-files-found: ignore
